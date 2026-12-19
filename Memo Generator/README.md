@@ -42,7 +42,9 @@ To deploy on a website, copy `index.html` to your web root. That's it.
 5. **(Optional) Add identification** — project name, recipient, preparer
 6. **Print to PDF** — Cmd/Ctrl+P, Letter size, no margins, background graphics ON
 
-The preview updates live as you change inputs. The document number is deterministic — the same configuration on the same day always produces the same number, so a reprinted memo matches its original.
+The preview updates live as you change inputs. The document number is deterministic — the same photometric data and configuration on the same day always produce the same number, so a reprinted memo matches its original.
+
+The memo is **withheld** (hidden and not printable) whenever it would not match the panel: while any input is outside its accepted range, and after a file is rejected. Printing always rebuilds the memo from the current inputs first.
 
 ## Methodology
 
@@ -58,7 +60,7 @@ where:
 - The summation runs over all luminaires within an adaptive influence window: at least ±3 poles per side, extending until poles sit at least 12 mounting heights beyond the module (residual truncation error below 0.1% for typical roadway geometry)
 - `LLF` is the user-supplied light loss factor
 
-Photometric data is applied at full candela multiplier per IES LM-63. The grid is sampled at 40 longitudinal × 11 transverse zone-center points per module (440 points). Methodology is consistent with the procedures used by DIALux and AGi32 for representative-section roadway analysis.
+Candela values are scaled by the candela multiplier stated in the file and by no other file factor: a ballast factor or TILT=INCLUDE factors other than 1.00 are read, **not applied**, and printed inside the memo as input qualifications, and the verdict is then "QUALIFIED" rather than a plain pass. The grid is sampled at 40 longitudinal × 11 transverse zone-center points per module (440 points). Methodology is consistent with the procedures used by DIALux and AGi32 for representative-section roadway analysis.
 
 ### Symmetry handling
 
@@ -67,6 +69,8 @@ The IES file's horizontal angle range determines how the distribution is mirrore
 - 0–90°: full quadrant symmetry (4× mirror)
 - 0–180°: half-plane symmetry (2× mirror)
 - 0–360°: no mirroring
+
+Any other horizontal angle set (for example 90–270°) is rejected. In the staggered arrangement, "pole spacing" is the distance between poles on the **same side**; the opposite row is offset by half of it, and the memo states the resulting distance between successive luminaires.
 
 ### Absolute photometry
 
@@ -141,12 +145,13 @@ The entire application is a single `index.html` file containing inline CSS and J
 
 The parser handles the IES LM-63 format with the following behavior:
 - TILT=NONE is fully supported
-- TILT=INCLUDE is parsed but the tilt multipliers are not currently applied (the candela web is read as-is); a warning is shown
+- TILT=INCLUDE is parsed but the tilt multipliers are not applied (the candela web is read as-is); when any factor differs from 1.00 this is printed in the memo and the verdict is QUALIFIED
 - TILT=&lt;filename&gt; external tilt files are rejected with a clear error (they cannot be resolved in-browser)
 - Scientific-notation and `.5`-style numbers are parsed; truncated files are detected and rejected with an error
 - Axially symmetric files (a single horizontal plane) are supported
-- Photometric type (Type C, B, A) is read; non-Type-C files trigger a warning since Type C coordinate handling is assumed
-- Ballast factor is read and surfaced as a warning when ≠ 1.0, but is not silently applied — fold it into your LLF if applicable
+- Photometric type (Type C, B, A) is read; non-Type-C files are **rejected** (v1.1 computed them as Type C with a warning)
+- Vertical angles must run from 0° to at least 90°, angles must be strictly increasing, candela must be non-negative, and the numeric block must match the header counts exactly — otherwise the file is rejected
+- Ballast factor is read and, when ≠ 1.00, is **not applied**; this is printed in the memo and the verdict is QUALIFIED. Confirm how the factor is to be handled before relying on the result
 - Keyword block (`[KEYWORD] value` lines before `TILT=`) is parsed for `[LUMINAIRE]` and `[LUMCAT]` to populate the display name
 
 For the vast majority of modern roadway luminaire IES files, none of these limitations are practically relevant.
@@ -157,9 +162,18 @@ The 40 × 11 grid (440 points) is a balance between accuracy and live-update res
 
 ### Document numbers
 
-Memo numbers take the form `PM-YYMMDD-XXXX`, where the suffix is a deterministic hash of the configuration (luminaire, geometry, thresholds) and the date. Identical inputs on the same day reproduce the same number; any input change produces a new one.
+Memo numbers take the form `PM-YYMMDD-XXXX`, where the suffix is a deterministic hash of the luminaire name, a fingerprint of the parsed photometric data, the configuration (geometry, thresholds) and the date. Identical inputs on the same day reproduce the same number; any input change — including a different IES file with the same luminaire name — produces a new one. The four-character suffix is a traceability aid, not a unique identifier; the full data fingerprint is printed in the "Photometry" cell.
 
 ## Changelog
+
+### v1.2 (Review 16 corrections)
+**False-pass fixes (regression tests in the repository's `tests/` folder):**
+- **No stale memo.** v1.1 left the previous memo on screen, printable and marked "Live", after a file was rejected or an input went out of range — so a printed memo could state "meets the user-specified thresholds" for a file or spacing other than the one in the panel. The memo is now withheld in both cases, and printing flushes any pending rebuild.
+- **Document number bound to the photometric data** (two files sharing a luminaire name no longer share a number); the data fingerprint and source file name are printed.
+- **Unsupported input is rejected** instead of producing a memo: Type A/B photometry, vertical angles not covering 0°–90°, unsupported horizontal angle sets, malformed numeric blocks. The engine no longer extends the edge candela sample past the tabulated web.
+- **Input qualifications are printed in the memo.** Parser warnings lived only in the inputs panel, which is hidden in print; the memo also stated "TILT=NONE" for every file. Unapplied file factors now appear on page 1, the methodology sentence describes the file actually used, and the verdict is "QUALIFIED" rather than a plain pass.
+- **Removed an unsupported statement** ("S/MH … is within the practical range for this luminaire's optical distribution") — the tool does not evaluate S/MH against anything.
+- **Staggered spacing** is described as same-side spacing with the resulting distance between successive luminaires.
 
 ### v1.1 (2026-06-12)
 **Accuracy fixes (engine validated with a 30-test Node suite, shared with the IES Spacing Calculator):**

@@ -381,7 +381,7 @@ body::before {
       </div>
     </div>
     <div class="header-right">
-      <div class="header-badge">v2.1 — IES RP-8</div>
+      <div class="header-badge">v2.2 — IES RP-8</div>
       <a href="https://windcalculations.com" class="header-link">Wind Calcs</a>
       <a href="https://oasisengineering.com" class="header-link">Oasis Engineering</a>
     </div>
@@ -528,12 +528,19 @@ body::before {
         <p style="margin-top:12px;font-size:11px;color:var(--text-muted)">Supports IESNA LM-63-2002 (.ies) — Type C photometry</p>
       </div>
 
+      <!-- Shown instead of results whenever the inputs on the left are not valid (Review 16) -->
+      <div class="empty-state" id="staleState" style="display:none" role="status" aria-live="polite">
+        <div class="big-icon">⚠</div>
+        <h2>Results Withheld</h2>
+        <p></p>
+      </div>
+
       <div class="results" id="results">
         <div class="summary-cards" id="summaryCards"></div>
 
         <div class="visual-section">
           <div class="visual-panel">
-            <h3><span class="icon">🔥</span> Illuminance Heatmap (Recommended Spacing)</h3>
+            <h3><span class="icon">🔥</span> <span id="heatmapTitle">Illuminance Heatmap</span></h3>
             <canvas id="heatmapCanvas" width="600" height="300"></canvas>
             <div style="display:flex;justify-content:space-between;margin-top:6px;">
               <span style="font-size:9px;color:var(--text-muted)">← Pole 1</span>
@@ -600,7 +607,7 @@ body::before {
 
         <div class="calc-footer">
           <strong>Disclaimer:</strong> For preliminary analysis only. Results must be verified by a licensed professional. Oasis Engineering LLC assumes no liability for design decisions based on this tool.
-          <br>v2.1 · © 2026 <a href="https://oasisengineering.com" target="_blank" rel="noopener">Oasis Engineering LLC</a> | Tampa, FL | <a href="https://windcalculations.com" target="_blank" rel="noopener">windcalculations.com</a>
+          <br>v2.2 · © 2026 <a href="https://oasisengineering.com" target="_blank" rel="noopener">Oasis Engineering LLC</a> | Tampa, FL | <a href="https://windcalculations.com" target="_blank" rel="noopener">windcalculations.com</a>
         </div>
       </div>
     </div>
@@ -617,11 +624,18 @@ let lastResults = null;
 let hasRunOnce = false;
 
 // ============================================================
-// SHARED PHOTOMETRIC ENGINE v2.1
-// Unit-tested against: isotropic-source ground truth (E = I/d²,
-// flux = 4πI), symmetry folding, sci-notation parsing,
-// TILT=INCLUDE skipping, nH=1 files, and pole-window convergence.
+// SHARED PHOTOMETRIC ENGINE v2.2
+// The text between ENGINE-BEGIN and ENGINE-END is embedded
+// byte-for-byte in BOTH ies-spacing-calculator.html and
+// Memo Generator/index.html. tests/engine.test.js fails if the two
+// copies differ or if any case below regresses. Never edit one
+// copy only.
+//
+// v2.2 (Review 16): the engine no longer invents intensity outside
+// the tabulated photometric web, and the parser rejects input it
+// cannot represent instead of computing a result from it.
 // ============================================================
+// >>> ENGINE-BEGIN
 function escapeHTML(s) {
   return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
@@ -654,11 +668,33 @@ function integrateFlux(va, ha, cd) {
   return flux;
 }
 
+// Short content fingerprint of parsed photometric data (FNV-1a, 32-bit,
+// hex). Binds exported results and memo numbers to the data actually
+// analysed. Traceability aid only — not a cryptographic hash.
+function iesFingerprint(ies) {
+  const s = JSON.stringify([ies.vertAngles, ies.horizAngles, ies.candela,
+    ies.ballastFactor, ies.tiltFactors, ies.lumens, ies.watts]);
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0).toString(16).toUpperCase().padStart(8, '0');
+}
+
 // IES LM-63 parser.
 // v2.1: scientific-notation numbers, ".5"-style numbers, nH=1 axial
 // symmetry accepted, truncated-file detection, explicit rejection of
-// external tilt files, nLamps applied to display lumens, ballast
-// factor surfaced (NOT silently applied), Type-C warning.
+// external tilt files, nLamps applied to display lumens.
+// v2.2 (Review 16) — the parser now REJECTS (throws) instead of
+// computing from:
+//   * photometric type other than Type C;
+//   * vertical angles that do not run from 0° (nadir) to at least 90°;
+//   * horizontal angle sets other than: one plane, 0–90, 0–180, 0–360;
+//   * angles that are not strictly increasing;
+//   * negative or non-finite candela values / candela multiplier;
+//   * a numeric block whose length disagrees with the header counts
+//     in either direction (short OR long).
+// File factors that are read but NOT applied to the candela values
+// are reported in `warnings`; any decision shown to the user must be
+// labelled as qualified while `warnings` is non-empty.
 function parseIES(text) {
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
   let luminaireName = '', lumcat = '', tiltIdx = -1;
@@ -671,39 +707,83 @@ function parseIES(text) {
     if (/^\s*TILT\s*=/i.test(ln)) { tiltIdx = i; break; }
   }
   if (tiltIdx === -1) throw new Error('Missing TILT= line — not a valid LM-63 file');
+  // LM-63 edition named on the first line, when present. Used only to
+  // describe header field 13, whose meaning differs between editions.
+  const firstLine = lines.slice(0, tiltIdx).find(l => l.trim()) || '';
+  const fmt = firstLine.match(/LM-63-(\d{4})/i);
+  const formatYear = fmt ? parseInt(fmt[1], 10) : (/IESNA\s*:?\s*91/i.test(firstLine) ? 1991 : null);
   const tiltLine = lines[tiltIdx].toUpperCase().replace(/\s+/g, '');
   const hasTiltData = tiltLine === 'TILT=INCLUDE';
   if (!hasTiltData && tiltLine !== 'TILT=NONE') {
     throw new Error('External tilt files (TILT=<filename>) are not supported');
   }
-  const matches = lines.slice(tiltIdx + 1).join(' ')
-    .match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g);
+  const dataText = lines.slice(tiltIdx + 1).join(' ');
+  const numRe = /[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g;
+  const matches = dataText.match(numRe);
   if (!matches || matches.length < 13) throw new Error('Photometric data block not found or incomplete');
+  // Everything after TILT= must be numbers separated by spaces/commas.
+  // Stray text can hide a missing sample (its digits get read as data).
+  const residue = dataText.replace(numRe, '').replace(/[\s,\x00\x1a]+/g, '');
+  if (residue) {
+    throw new Error('Unexpected non-numeric text in the photometric data block ("' + residue.slice(0, 16) + '") — refusing to guess the alignment');
+  }
   const nums = matches.map(Number);
   let idx = 0;
+  let tiltFactors = [];
   if (hasTiltData) {
     idx++; // lamp-to-luminaire geometry
     const nTilt = Math.round(nums[idx++]);
-    idx += nTilt * 2; // tilt angles + multiplying factors (read past, not applied)
+    if (!(nTilt >= 0) || idx + nTilt * 2 > nums.length) throw new Error('TILT=INCLUDE block is incomplete');
+    idx += nTilt;                                // tilt angles
+    tiltFactors = nums.slice(idx, idx + nTilt);  // multiplying factors: read, NOT applied
+    idx += nTilt;
   }
   const nLamps = Math.round(nums[idx++]);
   const lumensPerLamp = nums[idx++];
   const candelaMult = nums[idx++];
   const nV = Math.round(nums[idx++]), nH = Math.round(nums[idx++]);
-  if (nV < 2 || nH < 1) throw new Error('Invalid photometric web: need at least 2 vertical angles');
+  if (!(nV >= 2) || !(nH >= 1)) throw new Error('Invalid photometric web: need at least 2 vertical angles');
   const photoType = Math.round(nums[idx++]); // 1=C, 2=B, 3=A
-  idx++;       // units type
+  if (photoType !== 1) {
+    throw new Error('Photometric type ' + photoType + ' is not Type C — Type A/B photometry is not supported (the calculation assumes Type C angles)');
+  }
+  idx++;       // units type (luminous dimensions only; illuminance uses cd and the user-entered feet)
   idx += 3;    // width, length, height
   const ballastFactor = nums[idx++];
-  idx++;       // future use
+  const field13 = nums[idx++]; // 1991/1995: ballast-lamp photometric factor; 2002: future use; 2019: file generation type
   const watts = nums[idx++];
-  if (idx + nV + nH + nV * nH > nums.length) throw new Error('Truncated IES file: candela data incomplete');
+  const need = idx + nV + nH + nV * nH;
+  if (need > nums.length) throw new Error('Truncated IES file: candela data incomplete');
+  if (need < nums.length) {
+    throw new Error('IES data count mismatch: header declares ' + nV + ' vertical × ' + nH + ' horizontal angles but ' +
+      (nums.length - need) + ' extra numeric value(s) follow the candela block — refusing to guess the alignment');
+  }
+  if (!(candelaMult > 0) || !isFinite(candelaMult)) throw new Error('Candela multiplier must be a positive number');
   const va = nums.slice(idx, idx + nV); idx += nV;
   const ha = nums.slice(idx, idx + nH); idx += nH;
+  const increasing = a => a.every((v, i) => isFinite(v) && (i === 0 || v > a[i - 1]));
+  if (!increasing(va)) throw new Error('Vertical angles must be finite and strictly increasing');
+  if (!increasing(ha)) throw new Error('Horizontal angles must be finite and strictly increasing');
+  const tol = 1e-6;
+  if (Math.abs(va[0]) > tol || va[nV - 1] < 90 - tol || va[nV - 1] > 180 + tol) {
+    throw new Error('Vertical angles ' + va[0] + '°–' + va[nV - 1] + '° do not cover nadir (0°) to horizontal (90°): ' +
+      'the file has no data for part of the downward hemisphere, so pavement illuminance cannot be computed from it');
+  }
+  if (nH > 1) {
+    const h0 = ha[0], h1 = ha[nH - 1];
+    const supported = Math.abs(h0) <= tol && [90, 180, 360].some(e => Math.abs(h1 - e) <= tol);
+    if (!supported) {
+      throw new Error('Horizontal angle set ' + h0 + '°–' + h1 + '° is not supported (supported: single plane, 0–90, 0–180, 0–360)');
+    }
+  }
   const cd = [];
   for (let hi = 0; hi < nH; hi++) {
     const p = [];
-    for (let vi = 0; vi < nV; vi++) p.push(nums[idx++] * candelaMult);
+    for (let vi = 0; vi < nV; vi++) {
+      const c = nums[idx++] * candelaMult;
+      if (!(c >= 0) || !isFinite(c)) throw new Error('Candela values must be finite and non-negative');
+      p.push(c);
+    }
     cd.push(p);
   }
   const isAbsolute = lumensPerLamp <= 0;
@@ -711,27 +791,44 @@ function parseIES(text) {
     ? integrateFlux(va, ha, cd)
     : Math.max(nLamps, 1) * lumensPerLamp);
 
+  // Declared-but-unapplied file factors. Each entry qualifies every result.
   const warnings = [];
-  if (photoType !== 1) warnings.push('Photometry is not Type C — results assume Type C roadway convention');
-  if (hasTiltData) warnings.push('TILT=INCLUDE: tilt multipliers are read past but not applied');
-  if (ballastFactor && Math.abs(ballastFactor - 1) > 0.001) {
-    warnings.push('Ballast factor ' + ballastFactor.toFixed(2) + ' not auto-applied — fold into LLF if applicable');
+  const nonUnity = tiltFactors.filter(f => !(Math.abs(f - 1) <= 1e-6));
+  if (nonUnity.length) {
+    warnings.push('TILT=INCLUDE: tilt multiplying factors ' + Math.min(...tiltFactors).toFixed(2) + '–' +
+      Math.max(...tiltFactors).toFixed(2) + ' are declared in the file and NOT applied to the candela values');
   }
-  return {
+  if (!(Math.abs(ballastFactor - 1) <= 0.001)) {
+    warnings.push('Ballast factor ' + (isFinite(ballastFactor) ? ballastFactor.toFixed(2) : String(ballastFactor)) +
+      ' is declared in the file and NOT applied to the candela values');
+  }
+  if (formatYear !== 2019 && !(Math.abs(field13 - 1) <= 0.001)) {
+    warnings.push('Header field 13 = ' + (isFinite(field13) ? field13.toFixed(2) : String(field13)) +
+      ' (ballast-lamp photometric factor in LM-63-1991/1995 files; "future use" in LM-63-2002) is NOT applied to the candela values');
+  }
+  const ies = {
     name: luminaireName || lumcat || 'Unnamed luminaire',
     lumens, watts: watts || 0, vertAngles: va, horizAngles: ha,
     candela: cd, numVert: nV, numHoriz: nH, isAbsolute, candelaMult,
-    nLamps, ballastFactor, photoType, warnings
+    nLamps, ballastFactor, photoType, warnings,
+    tilt: hasTiltData ? 'INCLUDE' : 'NONE', tiltFactors, field13, formatYear
   };
+  ies.fingerprint = iesFingerprint(ies);
+  return ies;
 }
 
 // Bilinear candela lookup with symmetry folding.
-// v2.1: nH=1 axial symmetry, interpolation fractions clamped to [0,1]
-// (no extrapolation past the web), vertical angle clamped to the
-// file's actual range.
+// v2.1: nH=1 axial symmetry, interpolation fractions clamped to [0,1].
+// v2.2 (Review 16): a direction outside the tabulated web returns 0 cd.
+// v2.1 held the edge sample instead (zero-order extrapolation), which
+// produced illuminance from files that carry no data for the direction
+// requested. parseIES rejects such files; this guard keeps the lookup
+// safe for any caller that builds an `ies` object another way.
 function getCandela(ies, vd, hd) {
   const va = ies.vertAngles, ha = ies.horizAngles;
-  vd = Math.min(Math.max(vd, va[0]), va[va.length - 1]);
+  const eps = 1e-9;
+  if (!(vd >= va[0] - eps && vd <= va[va.length - 1] + eps)) return 0;
+  vd = Math.min(Math.max(vd, va[0]), va[va.length - 1]); // absorb float noise only
   let vi = 0;
   while (vi < va.length - 2 && va[vi + 1] <= vd) vi++;
   const vDen = va[vi + 1] - va[vi];
@@ -749,7 +846,8 @@ function getCandela(ies, vd, hd) {
   } else if (maxHa <= 181) {    // bilateral symmetry
     if (hd > 180) hd = 360 - hd;
   }
-  hd = Math.min(Math.max(hd, ha[0]), maxHa);
+  if (!(hd >= ha[0] - eps && hd <= maxHa + eps)) return 0;
+  hd = Math.min(Math.max(hd, ha[0]), maxHa);             // absorb float noise only
   let hi = 0;
   while (hi < ha.length - 2 && ha[hi + 1] <= hd) hi++;
   const hDen = ha[hi + 1] - ha[hi];
@@ -777,9 +875,10 @@ function calcE(ies, px, py, mh, x, y, rotDeg) {
 // One pole-to-pole module, 40×11 zone-center grid.
 // v2.1: pole influence window widened from ±1 module each side to an
 // adaptive window (≥3 modules, extending until poles sit ≥12×
-// mounting height beyond the module). The old narrow window
-// underestimated Eavg by up to ~1.8% and Emin by up to ~2.3% at
-// tight spacings.
+// mounting height beyond the module).
+// `sp` is the distance between poles ON THE SAME SIDE. In the
+// staggered arrangement the opposite row is offset by sp/2, so
+// successive luminaires along the road are sp/2 apart.
 function analyzeSpacing(ies, mH, sp, rW, off, llf, arr) {
   const nX = 40, nY = 11, vals = [];
   const stepX = sp / nX, stepY = rW / nY;
@@ -800,10 +899,17 @@ function analyzeSpacing(ies, mH, sp, rW, off, llf, arr) {
   const mn = Math.min(...vals), mx = Math.max(...vals);
   return {
     avg, min: mn, max: mx,
-    avgMinRatio: mn > 0 ? avg / mn : Infinity, // IES RP-8 standard: Avg/Min
+    avgMinRatio: mn > 0 ? avg / mn : Infinity, // Avg/Min
     maxMin: mn > 0 ? mx / mn : Infinity,
     grid: vals, numX: nX, numY: nY, sp, rW
   };
+}
+
+// Poles per mile for the layout analyzeSpacing() actually models:
+// one row at `sp` (single side) or two rows at `sp` each (staggered).
+// v2.1 reported 5280/sp for both, i.e. half the modelled staggered count.
+function polesPerMile(sp, arr) {
+  return Math.ceil((arr === 'staggered' ? 2 : 1) * 5280 / sp);
 }
 
 // Synthetic demo IES: generic LED cobra-head-style distribution.
@@ -847,6 +953,7 @@ function buildDemoIES() {
     ha.map((_, hi) => wrap(cd[hi])).join('\n')
   ].join('\n') + '\n';
 }
+// <<< ENGINE-END
 
 // ============================================================
 // UI CONTROLS
@@ -980,58 +1087,97 @@ function readNumericInputs(quiet) {
   return v;
 }
 
-function runCalculation(quiet) {
-  if (!iesData) return;
-  const v = readNumericInputs(quiet);
-  if (!v) return;
-  const { mH, tFc, tUni, rW, off, llf, minS, maxS } = v;
-
-  const spacings = [];
-  for (let s = minS; s <= maxS; s += 10) spacings.push(s);
-
+// Pure spacing scan + two-threshold screen (no DOM), so the decision
+// can be regression-tested. `bestSpacing` is null when no analysed
+// spacing meets BOTH targets. `shown*` is what the visuals display for
+// context in that case — it is never a recommendation (Review 16).
+function evaluateSpacings(ies, v, arr) {
   const results = [];
   let bestSpacing = null, bestResult = null;
-
-  for (const s of spacings) {
-    const r = analyzeSpacing(iesData, mH, s, rW, off, llf, arrangement);
+  for (let s = v.minS; s <= v.maxS; s += 10) {
+    const r = analyzeSpacing(ies, v.mH, s, v.rW, v.off, v.llf, arr);
     r.spacing = s;
-    // IES RP-8 check: Eavg >= target AND Avg/Min <= target ratio
-    if (r.avg >= tFc && r.avgMinRatio <= tUni) {
+    // Screen: Eavg >= target AND Avg/Min <= target ratio
+    if (r.avg >= v.tFc && r.avgMinRatio <= v.tUni) {
       r.status = 'pass'; bestSpacing = s; bestResult = r;
-    } else if (r.avg >= tFc && r.avgMinRatio <= tUni * 1.5) {
+    } else if (r.avg >= v.tFc && r.avgMinRatio <= v.tUni * 1.5) {
       r.status = 'warn';
     } else {
       r.status = 'fail';
     }
     results.push(r);
   }
-  const hasPassingResult = !!bestResult;
-  if (!bestResult) {
-    bestSpacing = results[0].spacing;
-    bestResult = results[0];
+  const hasPassingResult = bestResult !== null;
+  return {
+    results, hasPassingResult, bestSpacing,
+    shownSpacing: hasPassingResult ? bestSpacing : results[0].spacing,
+    shownResult: hasPassingResult ? bestResult : results[0]
+  };
+}
+
+// Results are withheld — not left on screen — whenever they would no
+// longer correspond to the inputs shown in the sidebar (Review 16).
+function withholdResults(message) {
+  lastResults = null;
+  document.getElementById('results').classList.remove('visible');
+  document.getElementById('liveNote').classList.remove('visible');
+  document.getElementById('emptyState').style.display = 'none';
+  const stale = document.getElementById('staleState');
+  stale.querySelector('p').textContent = message;
+  stale.style.display = 'flex';
+}
+
+function runCalculation(quiet) {
+  if (!iesData) return;
+  const v = readNumericInputs(quiet);
+  if (!v) {
+    if (hasRunOnce) {
+      withholdResults('One or more inputs are not valid. Results are withheld until every input is valid, so nothing shown here can be out of date.');
+    }
+    return;
   }
-  lastResults = { results, bestSpacing, params: v, arrangement, name: iesData.name };
+  const ev = evaluateSpacings(iesData, v, arrangement);
+  // Declared-but-unapplied file factors qualify every result.
+  const qualified = iesData.warnings.length > 0;
+  lastResults = {
+    results: ev.results, bestSpacing: ev.bestSpacing, hasPassingResult: ev.hasPassingResult,
+    params: v, arrangement, name: iesData.name,
+    warnings: iesData.warnings.slice(), fingerprint: iesData.fingerprint
+  };
   hasRunOnce = true;
   document.getElementById('liveNote').classList.add('visible');
 
   document.getElementById('emptyState').style.display = 'none';
+  document.getElementById('staleState').style.display = 'none';
   document.getElementById('results').classList.add('visible');
+  document.getElementById('heatmapTitle').textContent = ev.hasPassingResult
+    ? 'Illuminance Heatmap (Max Spacing Meeting Targets)'
+    : 'Illuminance Heatmap (Tightest Spacing Analyzed — Targets NOT Met)';
 
-  renderSummary(bestSpacing, bestResult, tFc, tUni, mH, hasPassingResult);
-  renderTable(results, bestSpacing, hasPassingResult);
-  renderHeatmap(bestResult);
-  renderSideProfile(mH, bestSpacing, rW, off, bestResult, tUni);
+  renderSummary(ev.shownSpacing, ev.shownResult, v.tFc, v.tUni, v.mH, ev.hasPassingResult, qualified);
+  renderTable(ev.results, ev.bestSpacing, ev.hasPassingResult, qualified);
+  renderHeatmap(ev.shownResult);
+  renderSideProfile(v.mH, ev.shownSpacing, v.rW, v.off, ev.shownResult, ev.hasPassingResult, qualified);
 }
 
-function renderSummary(sp, r, tFc, tUni, mH, hasPassingResult) {
-  const sc = r.status === 'pass' ? 'pass' : r.status === 'warn' ? 'warn' : 'fail';
+function renderSummary(sp, r, tFc, tUni, mH, hasPassingResult, qualified) {
+  const sc = !hasPassingResult ? (r.status === 'warn' ? 'warn' : 'fail') : qualified ? 'warn' : 'pass';
   const uc = r.avgMinRatio <= tUni ? 'pass' : r.avgMinRatio <= tUni * 1.5 ? 'warn' : 'fail';
   const safeName = escapeHTML(iesData.name);
+  const staggered = arrangement === 'staggered';
+  const layout = staggered
+    ? `staggered: ${sp} ft between poles on the same side, opposite row offset ${sp / 2} ft`
+    : 'single side';
+  const headLabel = !hasPassingResult ? 'No Compliant Spacing in Range'
+    : qualified ? 'Max Spacing Meeting Targets — QUALIFIED' : 'Max Recommended Spacing';
+  const headDetail = !hasPassingResult
+    ? 'Tightest spacing analyzed — try taller mounting, staggered layout, or a higher-output fixture'
+    : `${mH} ft mount | ${layout}` + (qualified ? ' · file factors NOT applied — see ⚠ file warnings' : '');
   document.getElementById('summaryCards').innerHTML = `
     <div class="summary-card ${sc}">
-      <div class="label">${hasPassingResult ? 'Max Recommended Spacing' : 'No Compliant Spacing in Range'}</div>
+      <div class="label">${headLabel}</div>
       <div class="value">${sp} ft</div>
-      <div class="detail">${hasPassingResult ? `${mH} ft mount | ${arrangement} side` : 'Tightest spacing analyzed — try taller mounting, staggered layout, or a higher-output fixture'}</div>
+      <div class="detail">${headDetail}</div>
     </div>
     <div class="summary-card ${r.avg >= tFc ? 'pass' : 'fail'}">
       <div class="label">Avg Maintained Illuminance</div>
@@ -1044,46 +1190,66 @@ function renderSummary(sp, r, tFc, tUni, mH, hasPassingResult) {
       <div class="detail">Max: ${tUni.toFixed(1)}:1 ${r.avgMinRatio <= tUni ? '✓' : '⚠'}</div>
     </div>
     <div class="summary-card info">
-      <div class="label">Poles per Mile</div>
-      <div class="value">${Math.ceil(5280 / sp)}</div>
+      <div class="label">Poles per Mile${staggered ? ' (both sides)' : ''}</div>
+      <div class="value">${polesPerMile(sp, arrangement)}</div>
       <div class="detail">${safeName}${iesData.watts ? ' @ ' + iesData.watts.toFixed(0) + 'W' : ''}</div>
     </div>`;
 }
 
-function renderTable(results, bestSp, hasPassingResult) {
+function renderTable(results, bestSp, hasPassingResult, qualified) {
   document.getElementById('resultsBody').innerHTML = results.map(r => {
     const rec = hasPassingResult && r.spacing === bestSp;
-    const b = r.status === 'pass' ? '<span class="status-badge pass">✓ PASS</span>'
+    const b = r.status === 'pass'
+      ? (qualified ? '<span class="status-badge warn">⚠ PASS — QUALIFIED</span>' : '<span class="status-badge pass">✓ PASS</span>')
       : r.status === 'warn' ? '<span class="status-badge warn">⚠ MARGINAL</span>'
       : '<span class="status-badge fail">✗ FAIL</span>';
     return `<tr class="${rec ? 'recommended' : ''}">
       <td>${r.spacing} ft${rec ? ' ★' : ''}</td>
       <td>${r.avg.toFixed(2)}</td><td>${r.min.toFixed(2)}</td><td>${r.max.toFixed(2)}</td>
       <td>${r.avgMinRatio.toFixed(1)}:1</td><td>${r.maxMin.toFixed(1)}:1</td>
-      <td>${Math.ceil(5280 / r.spacing)}</td><td>${b}</td></tr>`;
+      <td>${polesPerMile(r.spacing, arrangement)}</td><td>${b}</td></tr>`;
   }).join('');
 }
 
-function exportCSV() {
-  if (!lastResults) return;
-  const { results, bestSpacing, params, arrangement: arr, name } = lastResults;
+// Pure CSV builder (no DOM) so the export can be regression-tested.
+// Review 16: a row is marked Recommended only when a spacing actually
+// meets both targets; file qualifications and the staggered spacing
+// definition travel with the export.
+function buildCsvLines(lr) {
+  const { results, bestSpacing, hasPassingResult, params, arrangement: arr, name, warnings, fingerprint } = lr;
+  const qualified = warnings.length > 0;
+  const flat = s => String(s).replace(/[\r\n,]+/g, ' ');
   const lines = [
-    '# IES Spacing Calculator v2.1 — windcalculations.com / Oasis Engineering LLC',
+    '# IES Spacing Calculator v2.2 — windcalculations.com / Oasis Engineering LLC',
     '# Preliminary analysis only — verify with a licensed professional',
-    '# Luminaire: ' + name.replace(/[\r\n,]+/g, ' '),
+    '# Luminaire: ' + flat(name) + ' (IES data ID ' + fingerprint + ')',
     `# MH=${params.mH}ft RoadWidth=${params.rW}ft Offset=${params.off}ft LLF=${params.llf} Arrangement=${arr}`,
-    `# Targets: Eavg>=${params.tFc}fc Avg/Min<=${params.tUni}:1`,
-    'Spacing_ft,Eavg_fc,Emin_fc,Emax_fc,AvgMin_ratio,MaxMin_ratio,Poles_per_mile,Status,Recommended'
+    `# Targets: Eavg>=${params.tFc}fc Avg/Min<=${params.tUni}:1`
   ];
+  if (arr === 'staggered') {
+    lines.push('# Spacing_ft = distance between poles on the SAME side; the opposite row is offset by half of it; Poles_per_mile counts both sides');
+  }
+  for (const w of warnings) lines.push('# QUALIFIED - ' + flat(w));
+  lines.push(hasPassingResult
+    ? `# Result: largest analysed spacing meeting both targets = ${bestSpacing} ft` + (qualified ? ' (QUALIFIED - see above)' : '')
+    : '# Result: NO analysed spacing meets both targets - no spacing is recommended');
+  lines.push('Spacing_ft,Eavg_fc,Emin_fc,Emax_fc,AvgMin_ratio,MaxMin_ratio,Poles_per_mile,Status,Recommended');
   for (const r of results) {
     lines.push([
       r.spacing, r.avg.toFixed(3), r.min.toFixed(3), r.max.toFixed(3),
       isFinite(r.avgMinRatio) ? r.avgMinRatio.toFixed(2) : 'inf',
       isFinite(r.maxMin) ? r.maxMin.toFixed(2) : 'inf',
-      Math.ceil(5280 / r.spacing), r.status.toUpperCase(),
-      r.spacing === bestSpacing ? 'YES' : ''
+      polesPerMile(r.spacing, arr),
+      r.status === 'pass' && qualified ? 'PASS_QUALIFIED' : r.status.toUpperCase(),
+      hasPassingResult && r.spacing === bestSpacing ? 'YES' : ''
     ].join(','));
   }
+  return lines;
+}
+
+function exportCSV() {
+  if (!lastResults) return;
+  const lines = buildCsvLines(lastResults);
   const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
@@ -1140,7 +1306,10 @@ function renderHeatmap(result) {
   ctx.textAlign = 'right'; ctx.fillText((result.max * 0.8).toFixed(1) + '+ fc', bX + bW, bY - 2);
 }
 
-function renderSideProfile(mH, sp, rW, off, result, targetUni) {
+// Review 16: the badge reports the two-threshold screen for the spacing
+// drawn (both targets, not uniformity alone) and says "targets", not
+// "compliant" — this tool does not establish compliance with a standard.
+function renderSideProfile(mH, sp, rW, off, result, hasPassingResult, qualified) {
   const wrap = document.getElementById('sideProfileWrap');
   const svgW = 600, svgH = 280, pad = 40;
   const sc = Math.min((svgW - pad * 2) / (sp * 1.3), (svgH - pad * 2) / (mH * 1.4));
@@ -1148,7 +1317,11 @@ function renderSideProfile(mH, sp, rW, off, result, targetUni) {
   const px = ft => oX + ft * sc, py = ft => gY - ft * sc;
   const p1X = px(0), p2X = px(sp), ptY = py(mH);
   const cR = mH * Math.tan(70 * Math.PI / 180);
-  const uniOk = result.avgMinRatio <= targetUni;
+  const badge = !hasPassingResult
+    ? { text: '✗ TARGETS NOT MET', col: '#ef4444', fill: 'rgba(239,68,68,0.12)' }
+    : qualified
+      ? { text: '⚠ QUALIFIED', col: '#f59e0b', fill: 'rgba(245,158,11,0.12)' }
+      : { text: '✓ TARGETS MET', col: '#10b981', fill: 'rgba(16,185,129,0.12)' };
   const safeName = escapeHTML(iesData.name);
 
   wrap.innerHTML = `
@@ -1189,8 +1362,8 @@ function renderSideProfile(mH, sp, rW, off, result, targetUni) {
     <text x="${p1X - 26}" y="${(gY + ptY) / 2 + 4}" text-anchor="end" fill="#10b981" font-family="JetBrains Mono" font-size="10" font-weight="600">${mH} ft</text>
     <text x="${p1X}" y="${gY - 7}" text-anchor="middle" fill="#f59e0b" font-family="JetBrains Mono" font-size="9" font-weight="600">${result.max.toFixed(1)} fc</text>
     <text x="${(p1X + p2X) / 2}" y="${gY - 7}" text-anchor="middle" fill="${result.min >= 0.25 ? '#10b981' : '#ef4444'}" font-family="JetBrains Mono" font-size="9" font-weight="600">${result.min.toFixed(2)} fc min</text>
-    <rect x="${svgW - pad - 120}" y="8" width="120" height="26" rx="5" fill="${uniOk ? 'rgba(16,185,129,0.12)' : 'rgba(239,68,68,0.12)'}" stroke="${uniOk ? '#10b981' : '#ef4444'}" stroke-width="1"/>
-    <text x="${svgW - pad - 60}" y="26" text-anchor="middle" fill="${uniOk ? '#10b981' : '#ef4444'}" font-family="DM Sans" font-size="10" font-weight="700">${uniOk ? '✓ COMPLIANT' : '⚠ REVIEW'}</text>
+    <rect x="${svgW - pad - 130}" y="8" width="130" height="26" rx="5" fill="${badge.fill}" stroke="${badge.col}" stroke-width="1"/>
+    <text id="sideProfileBadge" x="${svgW - pad - 65}" y="26" text-anchor="middle" fill="${badge.col}" font-family="DM Sans" font-size="10" font-weight="700">${badge.text}</text>
     <text x="${pad + 2}" y="16" fill="#5e6a82" font-family="JetBrains Mono" font-size="9">${safeName} — ${iesData.lumens.toLocaleString()} lm</text>
   </svg>`;
 }

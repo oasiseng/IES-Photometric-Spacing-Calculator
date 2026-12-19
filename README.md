@@ -7,7 +7,7 @@
 Built by [Oasis Engineering LLC](https://oasisengineering.com) • Live at [windcalculations.com](https://windcalculations.com)
 
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-2.1-blue)
+![Version](https://img.shields.io/badge/version-2.2-blue)
 
 ---
 
@@ -33,12 +33,13 @@ For each spacing interval, the tool evaluates a 40 × 11 zone-center grid across
 ## Features
 
 - **IES LM-63 Parser** — Type C photometry with:
-  - `TILT=NONE` and `TILT=INCLUDE` handling (skips tilt data block correctly); external tilt files (`TILT=<filename>`) rejected with a clear error instead of silently misparsing
+  - `TILT=NONE` and `TILT=INCLUDE` handling (reads the tilt data block; multiplying factors are **not applied**, and any factor other than 1.00 marks every result **QUALIFIED**); external tilt files (`TILT=<filename>`) rejected with a clear error instead of silently misparsing
   - Scientific-notation and `.5`-style numbers
   - Candela multiplier application; number-of-lamps applied to display lumens
   - Absolute photometry detection (lumens ≤ 0) with exact cos-difference candela web integration
   - Bilateral symmetry (0°–180°), quadrant symmetry (0°–90°), and axially symmetric (single horizontal plane) files
-  - Truncated-file detection; non-Type-C, TILT=INCLUDE, and ballast-factor ≠ 1.0 conditions surfaced as warnings instead of being silently ignored
+  - **Rejected with a clear error (v2.2), never computed:** photometric Type A/B; vertical angles that do not run from 0° to at least 90°; horizontal angle sets other than a single plane, 0°–90°, 0°–180° or 0°–360° (for example 90°–270°); angles that are not strictly increasing; negative or non-finite candela; a numeric block that is shorter **or longer** than the header counts, or that contains stray text
+  - **Reported and carried into every output (v2.2):** ballast factor ≠ 1.00, TILT=INCLUDE factors ≠ 1.00, and header field 13 ≠ 1.00 in pre-2019 files are read but **not applied**; the summary, side profile, table and CSV are then labelled **QUALIFIED** instead of showing a plain pass
 - **IES RP-8 Road Classification** — Dropdown auto-populates target illuminance and uniformity based on road type, pedestrian activity level, and speed (verify values against the RP-8 edition governing your project):
   - Local / Residential (15–25 mph)
   - Collector (30–35 mph)
@@ -52,7 +53,7 @@ For each spacing interval, the tool evaluates a 40 × 11 zone-center grid across
 - **CSV Export** — Download the full spacing table with a header documenting the inputs
 - **Illuminance Heatmap** — Color-mapped canvas showing fc distribution between two poles, with pole markers
 - **Side Profile Visualization** — SVG light cone diagram with dimension callouts and animated luminaire indicators
-- **Poles per Mile** — Cost-relevant metric in every results row
+- **Poles per Mile** — Cost-relevant metric in every results row (both rows are counted for the staggered arrangement)
 
 ## Screenshots
 
@@ -110,6 +111,8 @@ This is implemented via `atan2(dx, dy)` (not `atan2(dy, dx)`) to align the mathe
 
 Far-side poles in staggered configuration are rotated 180° so the fixture's "street side" distribution illuminates the road surface rather than shining backwards. This is applied as a `rotDeg` offset to the horizontal angle before querying the candela array.
 
+**What "spacing" means here.** Every spacing this tool reports is the distance between two poles on the **same side** of the road. In the staggered arrangement the opposite row is offset by half of that, so successive luminaires along the road are **half the reported spacing** apart, and poles per mile counts both rows. Check this against the definition of spacing used by the criteria you are designing to before using a staggered result.
+
 ### Grid Placement
 
 Calculation points are placed at **zone centers** (half-step offset), not on boundaries. This prevents unrealistic Emax values at theoretical coordinates directly under the pole and aligns with IES RP-8 standard calculation methodology.
@@ -120,7 +123,7 @@ Each grid point sums contributions from an adaptive window of poles: at least 3 
 
 ### Interpolation Bounds
 
-Bilinear interpolation fractions on the candela web are clamped to [0, 1], and vertical angles are clamped to the file's actual angular range — the calculator never extrapolates past the photometric data.
+Bilinear interpolation fractions on the candela web are clamped to [0, 1]. A direction outside the tabulated web returns **0 cd** — the edge sample is never extended (v2.1 held the edge value, which produced illuminance from files with no data for the requested direction). Files that do not tabulate nadir (0°) through horizontal (90°) are rejected when loaded.
 
 ### Uniformity Convention
 
@@ -132,7 +135,9 @@ Uniformity is expressed as **Avg/Min** (e.g., 4.0:1), the North American IES RP-
 |---|---|---|
 | Point-source approximation | Negligible at ≥15 ft mounting heights | Not suitable for bollards (<5 ft) |
 | No luminaire tilt angle input | May underestimate throw for tilted fixtures | Use fixture IES that includes tilt in the photometric test |
-| TILT=INCLUDE multipliers not applied | Candela web read as-is | Use a TILT=NONE file for the installed orientation |
+| TILT=INCLUDE multipliers not applied | Candela web read as-is; results labelled QUALIFIED when any factor ≠ 1.00 | Use a TILT=NONE file for the installed orientation |
+| Ballast factor not applied | Candela web read as-is; results labelled QUALIFIED when the factor ≠ 1.00 | Confirm how the factor is to be handled before relying on the result |
+| Luminaire assumed at the pole (no arm / overhang input) | The light center is placed at the pole offset behind the road edge | Not representative of a luminaire on a bracket arm over the roadway |
 | No reflected light / interreflection | Conservative (underestimates actual illuminance) | Acceptable for roadway — low reflectance surfaces |
 | Single road cross-section | No medians, curbs, or sidewalk zones | Use DIALux for complex cross-sections |
 | No luminance calculations | Only illuminance (fc/lux) | RP-8 luminance method requires pavement classification |
@@ -155,6 +160,12 @@ ies-spacing-calculator/
 ├── ies-spacing-calculator.html   # The entire application (single file)
 ├── README.md                     # This file
 ├── LICENSE                       # MIT License
+├── package.json                  # Test runner only (dev dependency: jsdom); the tools need no install
+├── tests/                        # Regression tests: `npm install && npm test`
+│   ├── engine.test.js            #   photometric engine vs. closed-form values (no dependencies)
+│   ├── calculator-ui.test.js     #   displayed decision of this calculator (jsdom)
+│   ├── memo-ui.test.js           #   displayed decision of the Memo Generator (jsdom)
+│   └── lib/                      #   synthetic fixtures, closed-form oracle, page loaders
 └── test-fixtures/                # Sample IES files for testing
     ├── JSD-LSL50_IESNA2002.IES
     ├── JSD-LSL80_IESNA2002.IES
@@ -163,6 +174,16 @@ ies-spacing-calculator/
 ```
 
 ## Changelog
+
+### v2.2 (Review 16 corrections)
+**False-pass and understated-quantity fixes (regression tests in `tests/`; engine-only tests run with `node --test tests/engine.test.js`):**
+- **No intensity is invented outside the photometric web.** `getCandela` returned the edge sample for any direction beyond the tabulated range, so a file with vertical angles 90°–180° (no downward data) or 0°–60° produced a normal PASS. Out-of-range directions now return 0 cd and such files are rejected when loaded.
+- **Unsupported input is rejected, not computed:** Type A/B photometry, unsupported horizontal angle sets (e.g. 90°–270°), non-increasing angles, negative candela, and numeric blocks that disagree with the header counts in either direction.
+- **Declared-but-unapplied file factors qualify every result:** ballast factor, TILT=INCLUDE factors and pre-2019 header field 13 are still not applied, but the summary, side-profile badge, table and CSV now say QUALIFIED instead of PASS / COMPLIANT.
+- **"No compliant spacing" is no longer contradicted:** the side-profile badge tested uniformity alone and could show "✓ COMPLIANT" when every spacing failed; the CSV marked the tightest failing spacing `Recommended = YES`; the heatmap was titled "Recommended Spacing". All three now follow the two-target result. The badge reads "TARGETS MET / NOT MET" — the tool checks two user-set thresholds and does not establish compliance with a standard.
+- **Staggered poles per mile** counted one row (half the modelled luminaires); it now counts both, and the spacing definition is stated in the summary and CSV.
+- **Results are withheld while an input is invalid** instead of leaving the previous result on screen under a "Live" indicator.
+- CSV header now carries an IES data fingerprint, the result line, and any qualifications.
 
 ### v2.1 (2026-06-12)
 **Accuracy fixes (engine validated with a 30-test Node suite):**

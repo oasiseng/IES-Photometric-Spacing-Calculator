@@ -1,0 +1,17 @@
+{
+  "name": "ies-photometric-spacing-calculator-tests",
+  "version": "2.2.0",
+  "private": true,
+  "description": "Regression tests for the two single-file HTML tools. The tools themselves have no dependencies; jsdom is a dev-only dependency used by the UI tests.",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test tests/engine.test.js tests/calculator-ui.test.js tests/memo-ui.test.js",
+    "test:engine": "node --test tests/engine.test.js"
+  },
+  "devDependencies": {
+    "jsdom": "^31.3.0"
+  },
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  }
+}
